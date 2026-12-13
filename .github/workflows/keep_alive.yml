@@ -9,14 +9,15 @@ name: Keep-Alive Streamlit Cloud
 
 on:
   schedule:
-    # Ejecuta cada 6 horas para evitar que Streamlit Cloud hiberne por inactividad
-    - cron: '0 */6 * * *'
+    # Ejecuta cada 6 horas en minuto primo (:13) para evitar retrasos de cola en :00 y prevenir hibernación
+    - cron: '13 */6 * * *'
   workflow_dispatch: # Permite ejecutar manualmente desde la pestaña Actions en GitHub
 
 jobs:
   keepalive:
     # Ejecuta sobre un runner liviano Ubuntu en GitHub Actions
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       # Paso único: Enviar petición GET con curl siguiendo redirecciones y verificar código HTTP
       - name: Ping Streamlit Production App

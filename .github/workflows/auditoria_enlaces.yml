@@ -8,10 +8,10 @@
 name: Auditoria Semanal de Enlaces Activos
 
 on:
-  # Programación semanal automática
+  # Programación semanal automática (minuto primo :41 para evitar congestión cron :00/:30 en GitHub)
   schedule:
-    # Todos los domingos a las 05:30 AM hora de Chile (08:30 UTC)
-    - cron: '30 8 * * 0'
+    # Todos los domingos a las 04:41 AM hora de Chile verano UTC-3 (07:41 UTC)
+    - cron: '41 7 * * 0'
   # Ejecución manual configurable desde GitHub Actions
   workflow_dispatch:
     inputs:
@@ -75,4 +75,23 @@ jobs:
           name: reporte-auditoria-enlaces
           path: APP/data/reportes/ultima_auditoria_enlaces.json
           retention-days: 14
+
+      # Paso 6: Sincronizar reporte de auditoría de enlaces en el repositorio
+      - name: Sincronizar reporte de auditoria de enlaces en GitHub
+        if: ${{ inputs.dry_run != 'true' }}
+        continue-on-error: true
+        run: |
+          git config --global user.name "PerfumeTrending Bot"
+          git config --global user.email "bot@perfumetrending.cl"
+          git add APP/data/reportes/ultima_auditoria_enlaces.json 2>/dev/null || true
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(audit): actualizar reporte semanal de enlaces [skip ci]" || true
+            for i in {1..5}; do
+              git fetch origin main
+              git rebase -X theirs origin/main && git push origin main && break || {
+                git rebase --abort 2>/dev/null || true
+                sleep $((i * 3))
+              }
+            done
+          fi
 

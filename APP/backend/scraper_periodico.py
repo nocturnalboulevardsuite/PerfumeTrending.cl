@@ -4537,6 +4537,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--descubrir",
         action="store_true",
+        default=None,
         help="Activar auto-descubrimiento en memoria de nuevas fragancias en los feeds de tiendas.",
     )
     # Asignamos 'args' con parser.parse_args()

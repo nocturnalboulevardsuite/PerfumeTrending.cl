@@ -1,0 +1,96 @@
+# =============================================================================
+# PerfumeTrending.cl — Workflow CI/CD: Búsqueda y Descubrimiento Autónomo
+# =============================================================================
+# Propósito:
+# Ejecuta diariamente el motor de búsqueda y auto-descubrimiento de nuevas
+# fragancias (scraper_autonomo.py) en tiendas auditadas de Chile, registrando
+# nuevos perfumes legítimos y sus precios iniciales en Supabase Cloud.
+# Se programa en un minuto primo fuera de hora en punto (:23) para evitar la
+# congestión global de la cola cron de GitHub Actions en :00 y :30.
+name: Busqueda Autonoma de Nuevos Perfumes
+
+on:
+  schedule:
+    # Todos los días a las 02:23 AM hora de Chile verano UTC-3 (05:23 UTC)
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Limite de productos por pagina (default: 250)'
+        required: false
+        default: '250'
+      pages:
+        description: 'Paginas a rastrear por tienda (default: 3)'
+        required: false
+        default: '3'
+      stores:
+        description: 'Tiendas separadas por coma o all (ej: silk,elite,oferta)'
+        required: false
+        default: 'all'
+
+permissions:
+  contents: write
+
+jobs:
+  buscar-perfumes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: descubrimiento-autonomo-catalogo
+      cancel-in-progress: false
+    steps:
+      - name: Descargar codigo del repositorio
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configurar entorno Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Instalar dependencias
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Ejecutar Busqueda y Descubrimiento Autonomo de Perfumes
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          RETAIL_PROXY_URL: ${{ secrets.RETAIL_PROXY_URL }}
+        run: |
+          python APP/backend/scraper_autonomo.py \
+            --limit "${{ inputs.limit || '250' }}" \
+            --pages "${{ inputs.pages || '3' }}" \
+            --stores "${{ inputs.stores || 'all' }}"
+
+      - name: Guardar reporte de descubrimiento como artefacto
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reporte-descubrimiento-catalogo
+          path: APP/data/reportes/ultimo_descubrimiento.json
+          retention-days: 14
+
+      - name: Sincronizar reporte de descubrimiento en GitHub si hubo cambios
+        continue-on-error: true
+        run: |
+          git config --global user.name "PerfumeTrending Bot"
+          git config --global user.email "bot@perfumetrending.cl"
+          git add APP/data/reportes/ultimo_descubrimiento.json 2>/dev/null || true
+          if git diff --staged --quiet; then
+            echo "No se registraron cambios en ultimo_descubrimiento.json."
+          else
+            git commit -m "chore(discovery): actualizar reporte busqueda autonoma [skip ci]" || true
+            for i in {1..5}; do
+              git fetch origin main
+              git rebase -X theirs origin/main && git push origin main && break || {
+                git rebase --abort 2>/dev/null || true
+                sleep $((i * 3))
+              }
+            done
+            echo "Reporte de descubrimiento sincronizado exitosamente."
+          fi
