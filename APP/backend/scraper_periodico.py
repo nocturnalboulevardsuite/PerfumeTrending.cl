@@ -4025,6 +4025,7 @@ def ejecutar_ciclo_scraping_y_descubrimiento(
     ofertas_activas_set: Set[Tuple[int, int]] = set()
     # Asignamos 'perfume_last_verified' con {}
     perfume_last_verified: Dict[int, str] = {}
+    verif_por_perfume_tienda: Dict[Tuple[int, int], str] = {}
 
     # Operación de lectura o persistencia sobre tablas/RPC de Supabase Cloud
     sb = get_supabase(use_service_role=True)
@@ -4106,6 +4107,9 @@ def ejecutar_ciclo_scraping_y_descubrimiento(
                         if pid not in perfume_last_verified or ts > perfume_last_verified[pid]:
                             # Asignamos 'perfume_last_verified[pid]' con ts
                             perfume_last_verified[pid] = ts
+                        k_ver = (pid, t_id_oa)
+                        if k_ver not in verif_por_perfume_tienda or ts < verif_por_perfume_tienda[k_ver]:
+                            verif_por_perfume_tienda[k_ver] = ts
                     # Asignamos 'u_prod' con str(oa.get('url_producto') or '').strip()
                     u_prod = str(oa.get("url_producto") or "").strip()
                     # Evaluamos la condición lógica (u_prod.startswith('http') and v_info[2] != 'tester') para controlar el flujo
@@ -4175,12 +4179,16 @@ def ejecutar_ciclo_scraping_y_descubrimiento(
                 if pid not in perfume_last_verified or ts > perfume_last_verified[pid]:
                     # Asignamos 'perfume_last_verified[pid]' con ts
                     perfume_last_verified[pid] = ts
+                k_ver_sq = (pid, t_id_r)
+                if k_ver_sq not in verif_por_perfume_tienda or ts < verif_por_perfume_tienda[k_ver_sq]:
+                    verif_por_perfume_tienda[k_ver_sq] = ts
         # Ejecutamos instrucción: conn.close()
         conn.close()
         # Ejecución de consulta SQL parametrizada sobre la base de datos SQLite local
         logger.info(f"Catálogo cargado desde SQLite local: {len(perfumes_db)} perfumes, {len(tiendas_db)} tiendas.")
 
     # Filtrado selectivo opcional de tiendas (ej. --tiendas "Paris,Ripley")
+    tiendas_filtradas_activas = False
     if tiendas_filtro:
         terminos_t = [t.strip().lower() for t in tiendas_filtro if t and t.strip()]
         if terminos_t:
@@ -4190,18 +4198,43 @@ def ejecutar_ciclo_scraping_y_descubrimiento(
             ]
             if tiendas_filtradas:
                 tiendas_db = tiendas_filtradas
+                tiendas_filtradas_activas = True
                 logger.info(f"Filtro selectivo de tiendas activo: {[t['nombre'] for t in tiendas_db]}")
 
     # Priorización inteligente mediante cola LRU:
-    # 1. Perfumes sin verificación previa o nuevos (False, "")
-    # 2. Perfumes con auditoría más lejana en el tiempo (True, "2026-10-14...")
-    # 3. Perfumes auditados recientemente quedan al final de la cola (True, "2026-10-28...")
-    perfumes_db.sort(
-        key=lambda p: (
-            perfume_last_verified.get(p["id"]) is not None,
-            perfume_last_verified.get(p["id"]) or "",
+    # - Si hay filtro selectivo de tiendas (ej. Paris,Ripley), priorizamos primero los perfumes
+    #   que tienen ofertas en esas tiendas ordenados por su verificación MÁS ANTIGUA en ellas
+    #   (evitando que una actualización reciente de Shopify o Falabella esconda ofertas viejas de Ripley/Paris).
+    if tiendas_filtradas_activas:
+        tids_filtro = {int(t["id"]) for t in tiendas_db}
+
+        def _clave_lru_filtrada(perf: Dict[str, Any]) -> Tuple[bool, int, str]:
+            pid_c = int(perf["id"])
+            fechas_t = [
+                verif_por_perfume_tienda.get((pid_c, tid), "")
+                for tid in tids_filtro
+                if (pid_c, tid) in ofertas_activas_set
+            ]
+            if fechas_t:
+                # Perfumes con ofertas en las tiendas filtradas van primero (False < True).
+                # Si además son del catálogo destacado inicial (id <= 150) y llevan >1 día sin verificarse,
+                # o por orden estrictamente ascendente de su fecha más antigua en esas tiendas.
+                mas_antigua = min(fechas_t)
+                prioridad_destacado = 0 if (pid_c <= 150 and mas_antigua < datetime.now().strftime("%Y-%m-%d")) else 1
+                return (False, prioridad_destacado, mas_antigua)
+            return (True, 2, perfume_last_verified.get(pid_c) or "")
+
+        perfumes_db.sort(key=_clave_lru_filtrada)
+    else:
+        # 1. Perfumes sin verificación previa o nuevos (False, "")
+        # 2. Perfumes con auditoría más lejana en el tiempo (True, "2026-10-14...")
+        # 3. Perfumes auditados recientemente quedan al final de la cola (True, "2026-10-28...")
+        perfumes_db.sort(
+            key=lambda p: (
+                perfume_last_verified.get(p["id"]) is not None,
+                perfume_last_verified.get(p["id"]) or "",
+            )
         )
-    )
 
     # - ¿Qué hace esta fórmula matemática de Horizontal Sharding?:
     #   Aplica el operador módulo [idx % total_shards == (shard - 1)] para particionar los 3,224 perfumes en 4 subconjuntos disjuntos.
