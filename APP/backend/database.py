@@ -2912,6 +2912,65 @@ def tienda_comercializa_marca(tienda_nombre: str, marca: str, es_arabe_flag: Opt
 # - ¿Qué hace esta función (Trazabilidad de Auditorías)?:
 #   Registra el inicio de una sesión de scraping en la tabla 'scraping_runs'.
 #   Devuelve un run_id único para asociar cada precio extraído con su lote y trazar auditorías.
+# - ¿Qué hace esta función?:
+#   Ejecuta una operación contra Supabase PostgREST/RPC con reintentos exponenciales
+#   ante micro-cortes transitorios de infraestructura (HTTP 502/503/504/429, resets HTTP/2),
+#   evitando que un 503 de 1 segundo en la nube aborte un shard completo en GitHub Actions.
+def _es_error_transitorio_supabase(exc: Exception) -> bool:
+    txt = f"{type(exc).__name__}: {exc}".lower()
+    patrones_transitorios = (
+        "'code': '503'",
+        "'code': '502'",
+        "'code': '504'",
+        "'code': '429'",
+        "503",
+        "502",
+        "504",
+        "520",
+        "522",
+        "524",
+        "service unavailable",
+        "temporarily unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "too many requests",
+        "server disconnected",
+        "remoteprotocolerror",
+        "readtimeout",
+        "connecttimeout",
+        "connecterror",
+        "readerror",
+        "writeerror",
+        "connection reset",
+    )
+    return any(p in txt for p in patrones_transitorios)
+
+
+def _ejecutar_supabase_resiliente(
+    operacion_fn: Callable[[], Any],
+    etiqueta: str = "supabase_op",
+    max_intentos: int = 4,
+) -> Any:
+    ultimo_err: Optional[Exception] = None
+    for intento in range(max_intentos):
+        try:
+            return operacion_fn()
+        except Exception as exc:
+            ultimo_err = exc
+            if intento < max_intentos - 1 and _es_error_transitorio_supabase(exc):
+                espera = (0.75 * (2 ** intento)) + ((secrets.randbelow(350)) / 1000.0)
+                logger.warning(
+                    f"[RETRY SUPABASE {intento + 1}/{max_intentos - 1}] Error transitorio en {etiqueta} ({exc}). "
+                    f"Reintentando en {espera:.2f}s..."
+                )
+                time.sleep(espera)
+                continue
+            raise
+    if ultimo_err is not None:
+        raise ultimo_err
+    return None
+
+
 def iniciar_scraping_run(
     tipo_scraper: str,
     tienda_id: Optional[int] = None,
@@ -2935,7 +2994,10 @@ def iniciar_scraping_run(
                 # Asignamos 'payload['tienda_id']' con int(tienda_id)
                 payload["tienda_id"] = int(tienda_id)
             # Operación de lectura o persistencia sobre tablas/RPC de Supabase Cloud
-            resp = sb.table("scraping_runs").insert(payload).execute()
+            resp = _ejecutar_supabase_resiliente(
+                lambda: sb.table("scraping_runs").insert(payload).execute(),
+                etiqueta="iniciar_scraping_run",
+            )
             # Evaluamos la condición lógica (resp.data) para controlar el flujo
             if resp.data:
                 # Retornamos el resultado procesado (int(resp.data[0]['id']))
@@ -2992,17 +3054,20 @@ def finalizar_scraping_run(
         # Bloque try/except para manejo seguro de errores y resiliencia operativa
         try:
             # Operación de lectura o persistencia sobre tablas/RPC de Supabase Cloud
-            sb.table("scraping_runs").update({
-                "estado": estado_valido,
-                "fecha_fin": datetime.now(timezone.utc).isoformat(),
-                "productos_procesados": max(0, int(productos_procesados)),
-                "ofertas_nuevas": max(0, int(ofertas_nuevas)),
-                "cambios_precio": max(0, int(cambios_precio)),
-                "cambios_stock": max(0, int(cambios_stock)),
-                "cambios_url": max(0, int(cambios_url)),
-                "errores": max(0, int(errores)),
-                "mensaje_detalle": (mensaje_detalle or "")[:2000] or None,
-            }).eq("id", int(run_id)).execute()
+            _ejecutar_supabase_resiliente(
+                lambda: sb.table("scraping_runs").update({
+                    "estado": estado_valido,
+                    "fecha_fin": datetime.now(timezone.utc).isoformat(),
+                    "productos_procesados": max(0, int(productos_procesados)),
+                    "ofertas_nuevas": max(0, int(ofertas_nuevas)),
+                    "cambios_precio": max(0, int(cambios_precio)),
+                    "cambios_stock": max(0, int(cambios_stock)),
+                    "cambios_url": max(0, int(cambios_url)),
+                    "errores": max(0, int(errores)),
+                    "mensaje_detalle": (mensaje_detalle or "")[:2000] or None,
+                }).eq("id", int(run_id)).execute(),
+                etiqueta=f"finalizar_scraping_run({run_id})",
+            )
         except Exception as e:
             # Registro de evento diagnóstico en la bitácora (logger) del sistema
             logger.debug(f"No se pudo finalizar scraping_run {run_id}: {e}")
@@ -3146,14 +3211,17 @@ def registrar_observacion_oferta(observacion: Optional[Dict[str, Any]] = None, *
                 sb_variante_id = _CACHE_VARIANTE_SUPABASE_POR_TUPLA[k_var]
             else:
                 # Operación de lectura o persistencia sobre tablas/RPC de Supabase Cloud
-                r_v = (
-                    sb.table("variantes_perfume")
-                    .select("id")
-                    .eq("perfume_id", sb_perfume_id)
-                    .eq("volumen_ml", vol_int)
-                    .eq("formato", formato_raw)
-                    .limit(1)
-                    .execute()
+                r_v = _ejecutar_supabase_resiliente(
+                    lambda: (
+                        sb.table("variantes_perfume")
+                        .select("id")
+                        .eq("perfume_id", sb_perfume_id)
+                        .eq("volumen_ml", vol_int)
+                        .eq("formato", formato_raw)
+                        .limit(1)
+                        .execute()
+                    ),
+                    etiqueta="select_variante_perfume",
                 )
                 # Evaluamos la condición lógica (r_v.data) para controlar el flujo
                 if r_v.data:
@@ -3221,8 +3289,8 @@ def registrar_observacion_oferta(observacion: Optional[Dict[str, Any]] = None, *
 
         # Bloque try/except para manejo seguro de errores y resiliencia operativa
         try:
-            # Operación de lectura o persistencia sobre tablas/RPC de Supabase Cloud
-            rpc_res = sb.rpc("registrar_observacion_oferta", {
+            # Operación de lectura o persistencia sobre tablas/RPC de Supabase Cloud con reintento ante HTTP 503
+            rpc_payload = {
                 "p_variante_id": int(sb_variante_id),
                 "p_tienda_id": int(sb_tienda_id),
                 "p_precio_actual": precio_actual,
@@ -3230,7 +3298,11 @@ def registrar_observacion_oferta(observacion: Optional[Dict[str, Any]] = None, *
                 "p_en_stock": en_stock,
                 "p_url_producto": url_producto,
                 "p_scraping_run_id": scraping_run_id,
-            }).execute()
+            }
+            rpc_res = _ejecutar_supabase_resiliente(
+                lambda: sb.rpc("registrar_observacion_oferta", rpc_payload).execute(),
+                etiqueta=f"rpc_registrar_observacion_oferta(v={sb_variante_id},t={sb_tienda_id})",
+            )
             # Evaluamos la condición lógica (rpc_res.data) para controlar el flujo
             if rpc_res.data:
                 # Retornamos el resultado procesado (rpc_res.data)
@@ -3688,12 +3760,15 @@ def registrar_fallo_scraping(
                 limite_fallos = 1 if es_404 else 5
                 # Bloque try/except para manejo seguro de errores y resiliencia operativa
                 try:
-                    # Operación de lectura o persistencia sobre tablas/RPC de Supabase Cloud
-                    rpc_res = sb.rpc("registrar_fallo_scraping", {
-                        "p_variante_id": int(vid_item),
-                        "p_tienda_id": int(tienda_id),
-                        "p_mensaje": msg_clean,
-                    }).execute()
+                    # Operación de lectura o persistencia sobre tablas/RPC de Supabase Cloud con reintento ante HTTP 503
+                    rpc_res = _ejecutar_supabase_resiliente(
+                        lambda: sb.rpc("registrar_fallo_scraping", {
+                            "p_variante_id": int(vid_item),
+                            "p_tienda_id": int(tienda_id),
+                            "p_mensaje": msg_clean,
+                        }).execute(),
+                        etiqueta=f"rpc_registrar_fallo_scraping(v={vid_item},t={tienda_id})",
+                    )
                     # Asignamos 'res_data' con rpc_res.data or {'resultado': 'fallo_regis...
                     res_data = rpc_res.data or {"resultado": "fallo_registrado"}
                 except Exception as rpc_err:

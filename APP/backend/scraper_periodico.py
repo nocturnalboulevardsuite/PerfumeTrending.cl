@@ -3471,18 +3471,25 @@ def auditar_lote_perfumes(
                     # Asignamos 'formato_final' con str(var_data.get('formato') or detectar_fo...
                     formato_final = str(var_data.get("formato") or detectar_formato_oferta(p_nom, url_final))
 
-                    # Asignamos 'res_obs' con registrar_observacion_oferta({'perfume_id'...
-                    res_obs = registrar_observacion_oferta({
-                        "perfume_id": p_id,
-                        "tienda_id": t_id,
-                        "precio_actual": precio_actual_final,
-                        "precio_normal": precio_normal_final,
-                        "en_stock": stock_final,
-                        "url_producto": url_final,
-                        "volumen_ml": vol_final,
-                        "formato": formato_final,
-                        "scraping_run_id": run_id,
-                    })
+                    # Persistencia resiliente por oferta: si Supabase sigue caído tras todos los reintentos,
+                    # se registra en errores del lote sin abortar el shard completo.
+                    try:
+                        res_obs = registrar_observacion_oferta({
+                            "perfume_id": p_id,
+                            "tienda_id": t_id,
+                            "precio_actual": precio_actual_final,
+                            "precio_normal": precio_normal_final,
+                            "en_stock": stock_final,
+                            "url_producto": url_final,
+                            "volumen_ml": vol_final,
+                            "formato": formato_final,
+                            "scraping_run_id": run_id,
+                        })
+                    except Exception as exc_obs:
+                        msg_err_db = f"Aviso persistiendo oferta de {p_nom} en {t_nom}: {exc_obs}"
+                        logger.warning(msg_err_db)
+                        errores.append(msg_err_db)
+                        continue
                     # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras
                     res_tipo = res_obs.get("resultado")
                     # Evaluamos la condición lógica (res_tipo in ('creada', 'actualizada')) para controlar el flujo
@@ -3606,13 +3613,15 @@ def auditar_lote_perfumes(
                         if codigo_fallo in ("entidad_no_coincide", "volumen_ambiguo")
                         else codigo_fallo
                     )
-                    # Ejecutamos instrucción: registrar_fallo_scraping(tienda_id=t_id, perfume_id=...
-                    registrar_fallo_scraping(
-                        tienda_id=t_id,
-                        perfume_id=p_id,
-                        mensaje=motivo_fallo,
-                        motivo_codigo=codigo_registro,
-                    )
+                    try:
+                        registrar_fallo_scraping(
+                            tienda_id=t_id,
+                            perfume_id=p_id,
+                            mensaje=motivo_fallo,
+                            motivo_codigo=codigo_registro,
+                        )
+                    except Exception as exc_f_db:
+                        logger.warning(f"Aviso registrando fallo de scraping para {p_nom} en {t_nom}: {exc_f_db}")
                 # Actualizamos acumulativamente el valor de 'tiendas_stats[t_nom]['fallbacks_...'
                 tiendas_stats[t_nom]["fallbacks_seguridad"] += 1
                 # Evaluamos la condición lógica (not u_directa) para controlar el flujo

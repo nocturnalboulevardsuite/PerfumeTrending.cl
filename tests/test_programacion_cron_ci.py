@@ -152,6 +152,22 @@ class TestProgramacionCronYBlindajeCffi(unittest.TestCase):
             self.assertNotIn("[skip ci]", contenido, f"{yml.name} no debe hacer commits [skip ci] con GITHUB_TOKEN")
             self.assertNotIn("git push origin main", contenido, f"{yml.name} no debe sobrescribir main con bot commits")
 
+    def test_09_reintento_automatico_ante_http_503_transitorio_de_supabase(self):
+        import APP.backend.database as db_mod
+
+        intentos = {"n": 0}
+
+        def _op_inestable():
+            intentos["n"] += 1
+            if intentos["n"] < 3:
+                raise RuntimeError("{'message': 'Service Unavailable', 'code': '503', 'details': 'Service temporarily unavailable.'}")
+            return {"ok": True}
+
+        with patch.object(db_mod.time, "sleep"):
+            res = db_mod._ejecutar_supabase_resiliente(_op_inestable, etiqueta="test_rpc_503", max_intentos=4)
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(intentos["n"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
