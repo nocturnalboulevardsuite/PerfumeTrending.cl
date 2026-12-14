@@ -735,10 +735,14 @@ def ejecutar_descubrimiento_autonomo(
                     if (res is None or res.status_code in (403, 429)) and curl_requests is not None:
                         # Bloque try/except para manejo seguro de errores y resiliencia operativa
                         try:
-                            # Asignamos 's_cffi' con curl_requests.Session(impersonate='chrome1...
-                            s_cffi = curl_requests.Session(impersonate="chrome124")
-                            # Asignamos 'res_cffi' con s_cffi.get(t_endpoint, params=params, head...
-                            res_cffi = s_cffi.get(t_endpoint, params=params, headers=headers, timeout=15)
+                            # Cabeceras limpias sin sobrescribir User-Agent para mantener huella TLS nativa en curl_cffi
+                            headers_cffi = {
+                                "Accept": "application/json,text/plain,*/*",
+                                "Accept-Language": "es-CL,es;q=0.9,en;q=0.8",
+                                "Referer": t_url_base,
+                            }
+                            with curl_requests.Session(impersonate="chrome") as s_cffi:
+                                res_cffi = s_cffi.get(t_endpoint, params=params, headers=headers_cffi, timeout=15)
                             # Evaluamos la condición lógica (res_cffi.status_code == 200) para controlar el flujo
                             if res_cffi.status_code == 200:
                                 # Asignamos 'res' con res_cffi

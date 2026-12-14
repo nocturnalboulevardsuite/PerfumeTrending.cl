@@ -202,8 +202,8 @@ def evaluar_tienda(tienda: str, urls: List[str]) -> List[Dict[str, Any]]:
     # Asignamos 'resultados_tienda' con []
     resultados_tienda: List[Dict[str, Any]] = []
 
-    # Asignamos 'clientes' con ['requests', 'curl_cffi_chrome120']
-    clientes = ["requests", "curl_cffi_chrome120"]
+    # Comparamos requests estándar frente a curl_cffi con huella TLS Chrome moderna y cabeceras nativas limpias
+    clientes = ["requests", "curl_cffi_chrome"]
     # Recorremos iterativamente cada 'cliente' en clientes
     for cliente in clientes:
         # Evaluamos la condición lógica (cliente == 'requests') para controlar el flujo
@@ -215,8 +215,11 @@ def evaluar_tienda(tienda: str, urls: List[str]) -> List[Dict[str, Any]]:
             if curl_requests is None:
                 # Saltamos a la siguiente iteración del ciclo descartando el elemento actual
                 continue
-            # Asignamos 'sess' con curl_requests.Session(impersonate='chrome1...
-            sess = curl_requests.Session(impersonate="chrome120")
+            # Sesión curl_cffi con perfil TLS/HTTP2 de Chrome actual (sin sobrescribir User-Agent ni Sec-Ch-Ua)
+            try:
+                sess = curl_requests.Session(impersonate="chrome")
+            except Exception:
+                sess = curl_requests.Session(impersonate="chrome124")
 
         # Asignamos 'codigos' con Counter()
         codigos = Counter()
@@ -227,8 +230,15 @@ def evaluar_tienda(tienda: str, urls: List[str]) -> List[Dict[str, Any]]:
 
         # Recorremos iterativamente cada 'u' en urls
         for u in urls:
-            # Asignamos 'headers' con obtener_headers_navegador(referer=referer)
-            headers = obtener_headers_navegador(referer=referer)
+            # En curl_cffi preservamos User-Agent y Sec-Ch-Ua nativos para no romper la coherencia TLS/HTTP2
+            if cliente == "requests":
+                headers = obtener_headers_navegador(referer=referer)
+            else:
+                headers = {
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "es-CL,es;q=0.9,en;q=0.8",
+                    "Referer": referer,
+                }
             # Asignamos 't0' con time.perf_counter()
             t0 = time.perf_counter()
             # Bloque try/except para manejo seguro de errores y resiliencia operativa
@@ -322,7 +332,7 @@ def main() -> None:
 
     # Asignamos 'md_lines' con ['## Experimento Diagnóstico WAF Retail (`...
     md_lines = [
-        "## Experimento Diagnóstico WAF Retail (`requests` vs `curl_cffi chrome120`)",
+        "## Experimento Diagnóstico WAF Retail (`requests` vs `curl_cffi chrome`)",
         "",
         f"- **Fecha UTC:** `{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}`",
         f"- **Muestra por tienda:** `{args.sample}` URLs activas reales",

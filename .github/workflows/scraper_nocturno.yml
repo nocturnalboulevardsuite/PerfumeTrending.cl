@@ -5,16 +5,28 @@
 # Ejecuta diariamente el motor ETL de actualización de precios, stock y
 # auto-descubrimiento en 4 shards paralelos (Horizontal Sharding 25% c/u)
 # conectándose a Supabase Cloud.
+#
+# Arquitectura de Puntualidad e Idempotencia:
+# 1. Define ventanas cron escalonadas de respaldo para absorber demoras o
+#    descartes de la cola `on: schedule` compartida de GitHub Actions.
+# 2. Un job preflight ligero (< 3s, sin pip install) consulta `scraping_runs` en
+#    Supabase y garantiza idempotencia estricta (máximo 1 ciclo completo al día
+#    por `schedule`, mientras que `workflow_dispatch` se ejecuta siempre).
+# 3. Los reportes JSON se publican como artefactos de CI y en Supabase sin hacer
+#    commits automáticos de bot sobre `main`, evitando que GitHub desactive los
+#    disparadores cron de la rama principal.
 name: Actualizacion Nocturna de Precios y Stock
 
 on:
-  # Programación automática diaria mediante expresión Cron en UTC.
-  # Nota: Se usa minuto primo (:17) en lugar de :00 para evitar la congestión
-  # global de la cola cron de GitHub Actions que causaba atrasos de 9 a 17 horas.
   schedule:
-    # Todos los días a las 03:17 AM hora de Chile verano UTC-3 (06:17 UTC)
+    # Ventana primaria: 03:17 AM Chile UTC-3 (06:17 UTC)
     - cron: '17 6 * * *'
-  # Permite ejecución manual bajo demanda desde la interfaz web de GitHub Actions
+    # Ventana de respaldo 1: 04:47 AM Chile UTC-3 (07:47 UTC)
+    - cron: '47 7 * * *'
+    # Ventana de respaldo 2: 06:23 AM Chile UTC-3 (09:23 UTC)
+    - cron: '23 9 * * *'
+    # Red de seguridad matutina: 09:37 AM Chile UTC-3 (12:37 UTC)
+    - cron: '37 12 * * *'
   workflow_dispatch:
     inputs:
       batch_size:
@@ -34,46 +46,57 @@ on:
         required: false
         default: 'true'
 
-# Permisos de escritura en el repositorio para guardar reportes de auditoría JSON
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  actualizar-precios:
-    # Entorno de ejecución Linux Ubuntu gestionado por GitHub Actions
+  verificar-ventana:
     runs-on: ubuntu-latest
-    # Límite máximo de seguridad de 150 minutos por shard para evitar procesos colgados
+    timeout-minutes: 5
+    outputs:
+      ejecutar: ${{ steps.guardia.outputs.ejecutar }}
+    steps:
+      - name: Descargar codigo del repositorio
+        uses: actions/checkout@v4
+
+      - name: Verificar ventana de idempotencia en Supabase
+        id: guardia
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          python3 APP/backend/mantenimiento/verificar_ventana_cron.py \
+            --tipo precios \
+            --evento "${{ github.event_name }}"
+
+  actualizar-precios:
+    needs: verificar-ventana
+    if: needs.verificar-ventana.outputs.ejecutar == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 150
-    # Estrategia de particionamiento horizontal (4 runners simultáneos independientes)
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
-    # Control de concurrencia por shard para evitar ejecuciones duplicadas solapadas
     concurrency:
       group: scraper-nocturno-precios-shard-${{ matrix.shard }}
       cancel-in-progress: false
     steps:
-      # Paso 1: Clonar el código fuente del repositorio en el runner
       - name: Descargar codigo del repositorio
         uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Paso 2: Instalar Python 3.11 activando caché de paquetes pip para acelerar el arranque
       - name: Configurar entorno Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
-      # Paso 3: Actualizar gestor pip e instalar librerías desde requirements.txt (requests, curl_cffi, supabase, bs4)
       - name: Instalar dependencias
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      # Paso 4: Ejecutar el scraper periódico sobre el cuarto de catálogo asignado a este shard
       - name: Ejecutar Scraper Periodico de Precios y Stock (Rotaciones LRU - Shard ${{ matrix.shard }}/4)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -92,7 +115,6 @@ jobs:
           fi
           python APP/backend/scraper_periodico.py --shard ${{ matrix.shard }} --total-shards 4 $EXTRA_ARGS
 
-      # Paso 5: Generar tabla resumen de salud por tienda en el panel de GitHub Actions
       - name: Publicar tabla de salud por tienda y alertas no bloqueantes
         if: always()
         env:
@@ -102,32 +124,10 @@ jobs:
         run: |
           python APP/backend/mantenimiento/resumen_salud_ci.py --shard ${{ matrix.shard }}
 
-      # Paso 6: Respaldar los archivos JSON de reporte como artefactos descargables por 7 días
       - name: Guardar reporte de auditoria como artefacto
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: reporte-auditoria-shard-${{ matrix.shard }}
           path: APP/data/reportes/
-          retention-days: 7
-
-      # Paso 7: Hacer commit y push automático con rebase seguro de los reportes de auditoría al repositorio
-      - name: Sincronizar reporte de auditoria en GitHub si hubo cambios
-        continue-on-error: true
-        run: |
-          git config --global user.name "PerfumeTrending Bot"
-          git config --global user.email "bot@perfumetrending.cl"
-          git add APP/data/reportes/ 2>/dev/null || true
-          if git diff --staged --quiet; then
-            echo "No se registraron cambios de reporte en esta ejecucion (shard ${{ matrix.shard }})."
-          else
-            git commit -m "chore(etl): reporte auditoria shard ${{ matrix.shard }}/4 [skip ci]" || true
-            for i in {1..5}; do
-              git fetch origin main
-              git rebase -X theirs origin/main && git push origin main && break || {
-                git rebase --abort 2>/dev/null || true
-                sleep $((i * 3))
-              }
-            done
-            echo "Reporte shard ${{ matrix.shard }} sincronizado exitosamente con el repositorio."
-          fi
+          retention-days: 14

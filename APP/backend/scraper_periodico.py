@@ -332,12 +332,12 @@ except ImportError:
         TIENDAS_CRAWLER_CONFIG,
     )
 
-# Pool de User-Agents residenciales modernos
+# Pool de User-Agents residenciales modernos (100% Chromium/Chrome para coherencia estricta con Sec-Ch-Ua)
 USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 ]
 
 
@@ -405,6 +405,24 @@ CODIGOS_FALLO_CONTROLADOS: Tuple[str, ...] = (
 
 
 # - ¿Qué hace esta función?:
+#   Abre una sesión `curl_cffi` con el perfil TLS/HTTP2 de Chrome moderno (`impersonate="chrome"`),
+#   cayendo de forma resiliente a `chrome124` o `chrome120` si el entorno tiene una versión anterior.
+def _abrir_sesion_curl_cffi(proxies: Optional[Dict[str, str]] = None) -> Any:
+    # Recorremos perfiles de impersonación TLS de Chrome desde el más reciente al más compatible
+    for target in ("chrome", "chrome124", "chrome120"):
+        # Bloque try/except para manejo seguro de errores y resiliencia operativa
+        try:
+            # Si hay proxy configurado, lo adjuntamos explícitamente a la sesión
+            if proxies:
+                return curl_requests.Session(impersonate=target, proxies=proxies)
+            return curl_requests.Session(impersonate=target)
+        except Exception:
+            continue
+    # Último recurso con perfil clásico
+    return curl_requests.Session(impersonate="chrome120")
+
+
+# - ¿Qué hace esta función?:
 #   Ejecuta peticiones HTTP hacia tiendas departamentales (Falabella, Paris, Ripley)
 #   combinando `requests.Session` y `curl_cffi` con reintentos exponenciales, jitter
 #   y soporte opcional de `RETAIL_PROXY_URL`, preservando compatibilidad total con
@@ -421,10 +439,10 @@ def _peticion_retail_resiliente(
     - Si `session` es un mock de prueba unitaria (`type(session) is not requests.Session`),
       delega directamente a `session.get(...)` sin tocar la red real.
     - Para Falabella (`prefer_curl_cffi=False`): usa `requests.Session` primero (100 % éxito
-      verificado en GitHub Actions `probe_waf`) y recurre a `curl_cffi(chrome120)` solo ante 403/429
+      verificado en GitHub Actions `probe_waf`) y recurre a `curl_cffi(chrome)` solo ante 403/429
       fuera de Actions o con `RETAIL_PROXY_URL`.
-    - Para Ripley (`prefer_curl_cffi=True`): prioriza `curl_cffi(chrome120)` con huella TLS Chrome
-      y cabeceras alineadas, reintentando con backoff + jitter ante 429/5xx.
+    - Para Paris y Ripley (`prefer_curl_cffi=True`): prioriza `curl_cffi(chrome)` con huella TLS Chrome
+      nativa sin sobrescribir User-Agent ni Sec-Ch-Ua, evitando discrepancias de fingerprint en Cloudflare.
     """
     # Evaluamos la condición lógica (type(session) is not requests.Session) para controlar el flujo
     if type(session) is not requests.Session:
@@ -438,7 +456,8 @@ def _peticion_retail_resiliente(
     # Asignamos 'en_actions_sin_proxy' con bool(os.environ.get('GITHUB_ACTIONS')) and...
     en_actions_sin_proxy = bool(os.environ.get("GITHUB_ACTIONS")) and not proxy_url
 
-    # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras
+    # Cabeceras limpias para curl_cffi: NO sobrescribir User-Agent ni Sec-Ch-Ua para mantener
+    # coherencia 100% entre la huella TLS/JA3 + HTTP/2 nativa de curl_cffi y las cabeceras HTTP.
     headers_cffi = {
         "Accept": headers.get("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
         "Accept-Language": headers.get("Accept-Language", "es-CL,es;q=0.9,en;q=0.8"),
@@ -454,8 +473,8 @@ def _peticion_retail_resiliente(
         ultimo = None
         # Recorremos iterativamente cada 'intento' en range(2)
         for intento in range(2):
-            # Gestión automática de contexto y recursos para: curl_requests.Session(impersonate='chrome120', ...
-            with curl_requests.Session(impersonate="chrome120", proxies=proxies) as cs:
+            # Gestión automática de contexto y recursos para sesión curl_cffi con huella Chrome moderna
+            with _abrir_sesion_curl_cffi(proxies=proxies) as cs:
                 # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras
                 ultimo = cs.get(url, headers=headers_cffi, timeout=timeout, allow_redirects=True)
             # Evaluamos la condición lógica (ultimo.status_code not in (429, 500, 502, 503, 504)) para controlar el flujo
@@ -1173,8 +1192,8 @@ def extraer_variedades_falabella(
     if url_directa and url_directa.startswith("http"):
         # Bloque try/except para manejo seguro de errores y resiliencia operativa
         try:
-            # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras
-            res = _peticion_retail_resiliente(session, url_directa, headers=headers, timeout=10, prefer_curl_cffi=False)
+            # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras (curl_cffi primario en Paris)
+            res = _peticion_retail_resiliente(session, url_directa, headers=headers, timeout=10, prefer_curl_cffi=True)
             # Evaluamos la condición lógica (res.status_code in (403, 429) and diagnostico is not...) para controlar el flujo
             if res.status_code in (403, 429) and diagnostico is not None:
                 # Asignamos 'diagnostico['waf_bloqueado']' con True
@@ -1632,8 +1651,8 @@ def extraer_variedades_paris(
     if url_directa and url_directa.startswith("http"):
         # Bloque try/except para manejo seguro de errores y resiliencia operativa
         try:
-            # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras
-            res = _peticion_retail_resiliente(session, url_directa, headers=headers, timeout=10, prefer_curl_cffi=False)
+            # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras (curl_cffi primario en Paris)
+            res = _peticion_retail_resiliente(session, url_directa, headers=headers, timeout=10, prefer_curl_cffi=True)
             # Evaluamos la condición lógica (res.status_code in (403, 429) and diagnostico is not...) para controlar el flujo
             if res.status_code in (403, 429) and diagnostico is not None:
                 # Asignamos 'diagnostico['waf_bloqueado']' con True
@@ -1763,8 +1782,8 @@ def extraer_variedades_paris(
     url_search = f"https://www.paris.cl/search?q={q}"
     # Bloque try/except para manejo seguro de errores y resiliencia operativa
     try:
-        # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras
-        res_s = _peticion_retail_resiliente(session, url_search, headers=headers, timeout=10, prefer_curl_cffi=False)
+        # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras (curl_cffi primario en Paris)
+        res_s = _peticion_retail_resiliente(session, url_search, headers=headers, timeout=10, prefer_curl_cffi=True)
         # Evaluamos la condición lógica (res_s.status_code in (403, 429) and diagnostico is n...) para controlar el flujo
         if res_s.status_code in (403, 429) and diagnostico is not None:
             # Asignamos 'diagnostico['waf_bloqueado']' con True
@@ -1799,8 +1818,8 @@ def extraer_variedades_paris(
             for lk in links[:5]:
                 # Bloque try/except para manejo seguro de errores y resiliencia operativa
                 try:
-                    # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras
-                    res_p = _peticion_retail_resiliente(session, lk, headers=headers, timeout=8, prefer_curl_cffi=False)
+                    # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras (curl_cffi primario en Paris)
+                    res_p = _peticion_retail_resiliente(session, lk, headers=headers, timeout=8, prefer_curl_cffi=True)
                     # Evaluamos la condición lógica (res_p.status_code == 200) para controlar el flujo
                     if res_p.status_code == 200:
                         # Extracción y análisis de nodos del árbol DOM HTML mediante BeautifulSoup
@@ -1976,22 +1995,138 @@ def extraer_variedades_ripley(
     # Asignamos 'url_search' con f'https://simple.ripley.cl/search/{q}'
     url_search = f"https://simple.ripley.cl/search/{q}"
 
-    # Asignamos 'headers' con {'User-Agent': random.choice(USER_AGENTS),...
+    # Cabeceras limpias sin sobrescribir User-Agent ni Sec-Ch-Ua para que curl_cffi
+    # envíe su User-Agent nativo coherente con la huella TLS/JA3 y HTTP/2 de Chrome.
     headers = {
-        "User-Agent": random.choice(USER_AGENTS),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "es-CL,es;q=0.9,en;q=0.8",
         "Referer": "https://simple.ripley.cl/",
     }
+    proxy_url_rip = os.environ.get("RETAIL_PROXY_URL", "").strip()
+    proxies_rip = {"http": proxy_url_rip, "https": proxy_url_rip} if proxy_url_rip else None
+
+    # Función interna para parsear las variantes desde el __NEXT_DATA__ de una ficha PDP de Ripley
+    def _extraer_variantes_pdp_html(html_pdp: str, pdp_url_actual: str, titulo_respaldo: str = "") -> bool:
+        agregado = False
+        soup_p = BeautifulSoup(html_pdp, "html.parser")
+        tag_p = soup_p.find("script", id="__NEXT_DATA__")
+        if not (tag_p and tag_p.text):
+            return False
+        d_pdp = json.loads(tag_p.text)
+        prod_info = d_pdp.get("props", {}).get("pageProps", {}).get("detailProps", {}).get("data", {}).get("product", {})
+        if not prod_info:
+            return False
+        p_seller = prod_info.get("sellerName") or prod_info.get("marketplaceSeller")
+        if _es_vendedor_marketplace_no_verificado(p_seller, marca, perfume_nombre):
+            return False
+        variants = prod_info.get("variants", [])
+        pdp_title = prod_info.get("name", titulo_respaldo)
+        for v in variants:
+            price_obj = v.get("price", {})
+            sale_p = price_obj.get("sale", {}).get("valueNumber") or price_obj.get("master", {}).get("valueNumber")
+            norm_p = price_obj.get("master", {}).get("valueNumber") or sale_p
+            if not sale_p or not es_precio_valido(sale_p):
+                continue
+
+            vol = None
+            for def_attr in v.get("definingAttribute", []):
+                val_str = def_attr.get("value", "")
+                vol = extraer_volumen_ml_opcional(val_str)
+                if vol:
+                    break
+
+            if not vol:
+                for attr in v.get("attributes", []):
+                    if attr.get("usage") == "Defining" or "contenido_perfume" in (attr.get("identifier") or "").lower():
+                        vals = attr.get("Values", [{}])
+                        v_str = vals[0].get("values", "") if vals else ""
+                        vol = extraer_volumen_ml_opcional(v_str)
+                        if vol:
+                            break
+
+            if not vol:
+                vol = resolver_volumen_oferta(
+                    titulo_producto=pdp_title,
+                    url_slug=pdp_url_actual or "",
+                    volumen_ml_defecto=volumen_ml_defecto,
+                    n_variantes_producto=max(1, len(variants)),
+                    es_tester=(detectar_formato_oferta(pdp_title, pdp_url_actual or "") == "tester"),
+                )
+            if not vol or vol < 25:
+                if diagnostico is not None:
+                    diagnostico["exclusiones_volumen_ambiguo"] = diagnostico.get("exclusiones_volumen_ambiguo", 0) + 1
+                continue
+
+            res_v = coincide_entidad_detallada(
+                titulo=pdp_title,
+                perfume_nombre=perfume_nombre,
+                marca=marca,
+                concentracion=concentracion,
+                url=pdp_url_actual,
+                precio_candidato=int(sale_p),
+                precio_referencia=precio_referencia,
+            )
+            if not res_v.coincide:
+                continue
+
+            formato_det = res_v.formato_detectado or detectar_formato_oferta(pdp_title, pdp_url_actual)
+            clave_var = (vol, formato_det)
+            if clave_var in vols_vistos:
+                continue
+            vols_vistos.add(clave_var)
+
+            in_stock = (
+                bool(v.get("stock", False))
+                and not bool(v.get("notBuyable", False))
+                and not bool(v.get("notSelectable", False))
+                and "sin stock" not in str(v.get("statusUI", "")).lower()
+                and "agotado" not in str(v.get("statusUI", "")).lower()
+            )
+
+            norm_valido = norm_p if (es_precio_valido(norm_p) and norm_p > sale_p) else sale_p
+            variedades.append({
+                "exito": True,
+                "precio_actual": sale_p,
+                "precio_normal": norm_valido,
+                "url": pdp_url_actual,
+                "en_stock": in_stock,
+                "volumen_ml": vol,
+                "formato": formato_det,
+                "metodo": "Ripley Live PDP Variants",
+            })
+            agregado = True
+        return agregado
 
     # Bloque try/except para manejo seguro de errores y resiliencia operativa
+    c_session = None
     try:
-        # Asignamos 'c_session' con None
-        c_session = None
         # Evaluamos la condición lógica (curl_requests is not None) para controlar el flujo
         if curl_requests is not None:
-            # Asignamos 'c_session' con curl_requests.Session(impersonate='chrome1...
-            c_session = curl_requests.Session(impersonate="chrome124")
+            # Sesión curl_cffi con huella Chrome moderna y cabeceras nativas alineadas
+            c_session = _abrir_sesion_curl_cffi(proxies=proxies_rip)
+
+        # Intento 0: Si ya conocemos la URL directa de la ficha en Ripley, consultarla primero
+        # en 1 sola petición evitando golpear innecesariamente el buscador /search/.
+        if url_directa and str(url_directa).startswith("http"):
+            try:
+                res_dir = (
+                    c_session.get(url_directa, headers=headers, timeout=14)
+                    if c_session is not None
+                    else session.get(url_directa, headers=obtener_headers_navegador(referer="https://simple.ripley.cl/"), timeout=10)
+                )
+                if res_dir.status_code in (403, 429):
+                    if diagnostico is not None:
+                        diagnostico["waf_bloqueado"] = True
+                        diagnostico["http_status"] = res_dir.status_code
+                    return variedades
+                elif res_dir.status_code == 200:
+                    _extraer_variantes_pdp_html(res_dir.text, url_directa, perfume_nombre)
+                    if variedades and any(v.get("en_stock") for v in variedades):
+                        return variedades
+            except Exception as exc_dir:
+                logger.debug(f"Aviso consultando URL directa Ripley {url_directa}: {exc_dir}")
+
+        if c_session is not None:
             # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras
             res = c_session.get(url_search, headers=headers, timeout=14)
         else:
@@ -2162,9 +2297,8 @@ def extraer_variedades_ripley(
                     if pdp_url and c_session is not None:
                         # Bloque try/except para manejo seguro de errores y resiliencia operativa
                         try:
-                            # Asignamos 'headers_pdp' con {'User-Agent': headers['User-Agent'], 'Ref...
+                            # Cabeceras limpias sin User-Agent manual para preservar la huella nativa de curl_cffi
                             headers_pdp = {
-                                "User-Agent": headers["User-Agent"],
                                 "Referer": url_search,
                                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                                 "Accept-Language": "es-CL,es;q=0.9,en;q=0.8",
@@ -2173,139 +2307,7 @@ def extraer_variedades_ripley(
                             res_p = c_session.get(pdp_url, headers=headers_pdp, timeout=20)
                             # Evaluamos la condición lógica (res_p.status_code == 200) para controlar el flujo
                             if res_p.status_code == 200:
-                                # Extracción y análisis de nodos del árbol DOM HTML mediante BeautifulSoup
-                                soup_p = BeautifulSoup(res_p.text, "html.parser")
-                                # Extracción y análisis de nodos del árbol DOM HTML mediante BeautifulSoup
-                                tag_p = soup_p.find("script", id="__NEXT_DATA__")
-                                # Evaluamos la condición lógica (tag_p and tag_p.text) para controlar el flujo
-                                if tag_p and tag_p.text:
-                                    # Procesamiento de serialización o deserialización de estructura JSON
-                                    d_pdp = json.loads(tag_p.text)
-                                    # Asignamos 'prod_info' con d_pdp.get('props', {}).get('pageProps', {}...
-                                    prod_info = d_pdp.get("props", {}).get("pageProps", {}).get("detailProps", {}).get("data", {}).get("product", {})
-                                    # Asignamos 'p_seller' con prod_info.get('sellerName') or prod_info.g...
-                                    p_seller = prod_info.get("sellerName") or prod_info.get("marketplaceSeller")
-                                    # Evaluamos la condición lógica (_es_vendedor_marketplace_no_verificado(p_seller, mar...) para controlar el flujo
-                                    if _es_vendedor_marketplace_no_verificado(p_seller, marca, perfume_nombre):
-                                        # Saltamos a la siguiente iteración del ciclo descartando el elemento actual
-                                        continue
-                                    # Asignamos 'variants' con prod_info.get('variants', [])
-                                    variants = prod_info.get("variants", [])
-                                    # Asignamos 'pdp_title' con prod_info.get('name', p.get('name', ''))
-                                    pdp_title = prod_info.get("name", p.get("name", ""))
-
-                                    # Recorremos iterativamente cada 'v' en variants
-                                    for v in variants:
-                                        # Asignamos 'price_obj' con v.get('price', {})
-                                        price_obj = v.get("price", {})
-                                        # Asignamos 'sale_p' con price_obj.get('sale', {}).get('valueNumber...
-                                        sale_p = price_obj.get("sale", {}).get("valueNumber") or price_obj.get("master", {}).get("valueNumber")
-                                        # Asignamos 'norm_p' con price_obj.get('master', {}).get('valueNumb...
-                                        norm_p = price_obj.get("master", {}).get("valueNumber") or sale_p
-                                        # Evaluamos la condición lógica (not sale_p or not es_precio_valido(sale_p)) para controlar el flujo
-                                        if not sale_p or not es_precio_valido(sale_p):
-                                            # Saltamos a la siguiente iteración del ciclo descartando el elemento actual
-                                            continue
-
-                                        # Asignamos 'vol' con None
-                                        vol = None
-                                        # Recorremos iterativamente cada 'def_attr' en v.get('definingAttribute', [])
-                                        for def_attr in v.get("definingAttribute", []):
-                                            # Asignamos 'val_str' con def_attr.get('value', '')
-                                            val_str = def_attr.get("value", "")
-                                            # Asignamos 'vol' con extraer_volumen_ml_opcional(val_str)
-                                            vol = extraer_volumen_ml_opcional(val_str)
-                                            # Evaluamos la condición lógica (vol) para controlar el flujo
-                                            if vol:
-                                                # Interrumpimos el ciclo actual al cumplirse la condición de salida
-                                                break
-
-                                        # Evaluamos la condición lógica (not vol) para controlar el flujo
-                                        if not vol:
-                                            # Recorremos iterativamente cada 'attr' en v.get('attributes', [])
-                                            for attr in v.get("attributes", []):
-                                                # Evaluamos la condición lógica (attr.get('usage') == 'Defining' or 'contenido_perfum...) para controlar el flujo
-                                                if attr.get("usage") == "Defining" or "contenido_perfume" in (attr.get("identifier") or "").lower():
-                                                    # Asignamos 'vals' con attr.get('Values', [{}])
-                                                    vals = attr.get("Values", [{}])
-                                                    # Asignamos 'v_str' con vals[0].get('values', '') if vals else ''
-                                                    v_str = vals[0].get("values", "") if vals else ""
-                                                    # Asignamos 'vol' con extraer_volumen_ml_opcional(v_str)
-                                                    vol = extraer_volumen_ml_opcional(v_str)
-                                                    # Evaluamos la condición lógica (vol) para controlar el flujo
-                                                    if vol:
-                                                        # Interrumpimos el ciclo actual al cumplirse la condición de salida
-                                                        break
-
-                                        # Evaluamos la condición lógica (not vol) para controlar el flujo
-                                        if not vol:
-                                            # Asignamos 'vol' con resolver_volumen_oferta(titulo_producto=pd...
-                                            vol = resolver_volumen_oferta(
-                                                titulo_producto=pdp_title,
-                                                url_slug=pdp_url or "",
-                                                volumen_ml_defecto=volumen_ml_defecto,
-                                                n_variantes_producto=max(1, len(variants)),
-                                                es_tester=(detectar_formato_oferta(pdp_title, pdp_url or "") == "tester"),
-                                            )
-                                        # Evaluamos la condición lógica (not vol or vol < 25) para controlar el flujo
-                                        if not vol or vol < 25:
-                                            # Evaluamos la condición lógica (diagnostico is not None) para controlar el flujo
-                                            if diagnostico is not None:
-                                                # Asignamos 'diagnostico['exclusiones_volumen...' con diagnostico.get('exclusiones_volumen_ambig...
-                                                diagnostico["exclusiones_volumen_ambiguo"] = diagnostico.get("exclusiones_volumen_ambiguo", 0) + 1
-                                            # Saltamos a la siguiente iteración del ciclo descartando el elemento actual
-                                            continue
-
-                                        # Asignamos 'res_v' con coincide_entidad_detallada(titulo=pdp_titl...
-                                        res_v = coincide_entidad_detallada(
-                                            titulo=pdp_title,
-                                            perfume_nombre=perfume_nombre,
-                                            marca=marca,
-                                            concentracion=concentracion,
-                                            url=pdp_url,
-                                            precio_candidato=int(sale_p),
-                                            precio_referencia=precio_referencia,
-                                        )
-                                        # Evaluamos la condición lógica (not res_v.coincide) para controlar el flujo
-                                        if not res_v.coincide:
-                                            # Saltamos a la siguiente iteración del ciclo descartando el elemento actual
-                                            continue
-
-                                        # Asignamos 'formato_det' con res_v.formato_detectado or detectar_format...
-                                        formato_det = res_v.formato_detectado or detectar_formato_oferta(pdp_title, pdp_url)
-                                        # Asignamos 'clave_var' con (vol, formato_det)
-                                        clave_var = (vol, formato_det)
-                                        # Evaluamos la condición lógica (clave_var in vols_vistos) para controlar el flujo
-                                        if clave_var in vols_vistos:
-                                            # Saltamos a la siguiente iteración del ciclo descartando el elemento actual
-                                            continue
-                                        # Ejecutamos instrucción: vols_vistos.add(clave_var)
-                                        vols_vistos.add(clave_var)
-
-                                        # Asignamos 'in_stock' con bool(v.get('stock', False)) and (not bool(...
-                                        in_stock = (
-                                            bool(v.get("stock", False))
-                                            and not bool(v.get("notBuyable", False))
-                                            and not bool(v.get("notSelectable", False))
-                                            and "sin stock" not in str(v.get("statusUI", "")).lower()
-                                            and "agotado" not in str(v.get("statusUI", "")).lower()
-                                        )
-
-                                        # Asignamos 'norm_valido' con norm_p if es_precio_valido(norm_p) and nor...
-                                        norm_valido = norm_p if (es_precio_valido(norm_p) and norm_p > sale_p) else sale_p
-                                        # Ejecutamos instrucción: variedades.append({'exito': True, 'precio_actual': s...
-                                        variedades.append({
-                                            "exito": True,
-                                            "precio_actual": sale_p,
-                                            "precio_normal": norm_valido,
-                                            "url": pdp_url,
-                                            "en_stock": in_stock,
-                                            "volumen_ml": vol,
-                                            "formato": formato_det,
-                                            "metodo": "Ripley Live PDP Variants",
-                                        })
-                                        # Asignamos 'added_from_pdp' con True
-                                        added_from_pdp = True
+                                added_from_pdp = _extraer_variantes_pdp_html(res_p.text, pdp_url, p.get("name", ""))
                         except Exception as e_pdp:
                             # Registro de evento diagnóstico en la bitácora (logger) del sistema
                             logger.debug(f"Aviso leyendo PDP Ripley {pdp_url}: {e_pdp}")
@@ -2366,6 +2368,13 @@ def extraer_variedades_ripley(
     except Exception as e:
         # Registro de evento diagnóstico en la bitácora (logger) del sistema
         logger.warning(f"Error consultando Ripley para '{perfume_nombre}': {e}")
+    finally:
+        # Cerramos sesión curl_cffi para liberar descriptores de red
+        if c_session is not None and hasattr(c_session, "close"):
+            try:
+                c_session.close()
+            except Exception:
+                pass
 
     # Evaluamos la condición lógica (not variedades and url_directa) para controlar el flujo
     if not variedades and url_directa:
@@ -3940,6 +3949,7 @@ def ejecutar_ciclo_scraping_y_descubrimiento(
     shard: Optional[int] = None,
     total_shards: Optional[int] = None,
     descubrir: Optional[bool] = None,
+    tiendas_filtro: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Orquesta el ciclo de extracción ETL en rotaciones sucesivas priorizadas mediante cola LRU:
@@ -4169,6 +4179,18 @@ def ejecutar_ciclo_scraping_y_descubrimiento(
         conn.close()
         # Ejecución de consulta SQL parametrizada sobre la base de datos SQLite local
         logger.info(f"Catálogo cargado desde SQLite local: {len(perfumes_db)} perfumes, {len(tiendas_db)} tiendas.")
+
+    # Filtrado selectivo opcional de tiendas (ej. --tiendas "Paris,Ripley")
+    if tiendas_filtro:
+        terminos_t = [t.strip().lower() for t in tiendas_filtro if t and t.strip()]
+        if terminos_t:
+            tiendas_filtradas = [
+                t for t in tiendas_db
+                if any(term in str(t.get("nombre", "")).lower() for term in terminos_t)
+            ]
+            if tiendas_filtradas:
+                tiendas_db = tiendas_filtradas
+                logger.info(f"Filtro selectivo de tiendas activo: {[t['nombre'] for t in tiendas_db]}")
 
     # Priorización inteligente mediante cola LRU:
     # 1. Perfumes sin verificación previa o nuevos (False, "")
@@ -4540,6 +4562,12 @@ if __name__ == "__main__":
         default=None,
         help="Activar auto-descubrimiento en memoria de nuevas fragancias en los feeds de tiendas.",
     )
+    parser.add_argument(
+        "--tiendas",
+        type=str,
+        default=os.environ.get("SCRAPER_TIENDAS", ""),
+        help="Lista opcional de tiendas separadas por coma (ej: 'Paris,Ripley'). Vacío = todas.",
+    )
     # Asignamos 'args' con parser.parse_args()
     args = parser.parse_args()
 
@@ -4559,6 +4587,11 @@ if __name__ == "__main__":
             # Registro de evento diagnóstico en la bitácora (logger) del sistema
             logger.warning(f"Error reiniciando circuit breaker: {e_cb_rm}")
 
+    lista_tiendas_cli = [x.strip() for x in (args.tiendas or "").split(",") if x.strip()] or None
+    # Si solo se piden tiendas retail departamentales, evitamos precargar feeds Shopify/WooCommerce en RAM
+    if lista_tiendas_cli and all(any(r in x.lower() for r in ("paris", "ripley", "falabella")) for x in lista_tiendas_cli):
+        os.environ["SCRAPER_ENABLE_BULK"] = "false"
+
     # Asignamos 'resultado' con ejecutar_ciclo_scraping_y_descubrimiento(b...
     resultado = ejecutar_ciclo_scraping_y_descubrimiento(
         batch_size=args.batch_size,
@@ -4567,6 +4600,7 @@ if __name__ == "__main__":
         shard=args.shard,
         total_shards=args.total_shards,
         descubrir=args.descubrir,
+        tiendas_filtro=lista_tiendas_cli,
     )
     # Asignamos 'sep_box' con '=' * 60
     sep_box = "=" * 60

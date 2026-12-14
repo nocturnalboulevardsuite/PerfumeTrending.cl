@@ -333,26 +333,22 @@ def ejecutar_auditoria_enlaces(
 
         # Bloque try/except para manejo seguro de errores y resiliencia operativa
         try:
-            # Preferimos curl_cffi con impersonación TLS de Chrome 120 para reducir falsos bloqueos WAF
-            if curl_requests is not None:
-                # Gestión automática de contexto y recursos para: curl_requests.Session(impersonate='chrome120')
-                with curl_requests.Session(impersonate="chrome120") as s:
-                    # Petición HTTP GET hacia el servidor externo con control de timeout y cabeceras
+            es_falabella = "falabella.com" in url.lower()
+            # En Falabella requests estándar tiene 100% de éxito en GitHub Actions; en el resto priorizamos curl_cffi Chrome
+            if curl_requests is not None and not es_falabella:
+                with curl_requests.Session(impersonate="chrome") as s:
                     resp = s.get(url, headers=headers, timeout=10, allow_redirects=True)
-                    # Asignamos 'code' con int(resp.status_code)
                     code = int(resp.status_code)
-                    # Asignamos 'fin_u' con str(resp.url)
                     fin_u = str(resp.url)
-                    # Asignamos 'txt' con resp.text or ''
                     txt = resp.text or ""
             else:
-                # Fallback a requests estándar si curl_cffi no está instalado en el entorno
-                resp = requests.get(url, headers=headers, timeout=10, allow_redirects=True)
-                # Asignamos 'code' con int(resp.status_code)
+                headers_req = {
+                    **headers,
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                }
+                resp = requests.get(url, headers=headers_req, timeout=10, allow_redirects=True)
                 code = int(resp.status_code)
-                # Asignamos 'fin_u' con str(resp.url)
                 fin_u = str(resp.url)
-                # Asignamos 'txt' con resp.text or ''
                 txt = resp.text or ""
 
             # Guardamos código HTTP, URL final tras redirecciones y clasificación semántica
